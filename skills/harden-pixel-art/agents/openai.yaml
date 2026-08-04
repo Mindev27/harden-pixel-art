@@ -1,0 +1,4 @@
+interface:
+  display_name: "Harden Pixel Art"
+  short_description: "Enforce real pixel raster contracts on generated art"
+  default_prompt: "Use $harden-pixel-art to generate and validate a game-ready native pixel asset."
