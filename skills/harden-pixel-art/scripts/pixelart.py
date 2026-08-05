@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, UnidentifiedImageError
 
 
 REPORT_VERSION = 1
@@ -125,6 +125,121 @@ def _pixel_data(image: Image.Image) -> list[Any]:
     if flattened is not None:
         return list(flattened())
     return list(image.getdata())
+
+
+def _checkerboard_review(image: Image.Image, scale: int) -> Image.Image:
+    """Return an opaque review preview without changing the exact preview."""
+    size = (image.width * scale, image.height * scale)
+    enlarged = image.convert("RGBA").resize(size, Image.Resampling.NEAREST)
+    background = Image.new("RGBA", size, (224, 224, 224, 255))
+    draw = ImageDraw.Draw(background)
+    tile = max(4, scale * 2)
+    darker = (184, 184, 184, 255)
+    for top in range(0, size[1], tile):
+        for left in range(0, size[0], tile):
+            if ((left // tile) + (top // tile)) % 2:
+                draw.rectangle(
+                    (left, top, min(left + tile - 1, size[0] - 1), min(top + tile - 1, size[1] - 1)),
+                    fill=darker,
+                )
+    return Image.alpha_composite(background, enlarged).convert("RGB")
+
+
+def _grid_visual_review(
+    image: Image.Image,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Report structural visual heuristics without pretending to judge taste."""
+    rgba = image.convert("RGBA")
+    visible = {
+        (index % rgba.width, index // rgba.width)
+        for index, pixel in enumerate(_pixel_data(rgba))
+        if pixel[3] == 255
+    }
+    if not visible:
+        return {
+            "bounding_box": None,
+            "bounding_box_fill_ratio": 0.0,
+            "canvas_coverage_ratio": 0.0,
+            "connected_components": 0,
+            "component_sizes": [],
+            "isolated_pixels": 0,
+            "edge_contacts": [],
+        }, []
+
+    xs = [point[0] for point in visible]
+    ys = [point[1] for point in visible]
+    left, right = min(xs), max(xs)
+    top, bottom = min(ys), max(ys)
+    bbox_area = (right - left + 1) * (bottom - top + 1)
+    edge_contacts = []
+    if left == 0:
+        edge_contacts.append("left")
+    if right == rgba.width - 1:
+        edge_contacts.append("right")
+    if top == 0:
+        edge_contacts.append("top")
+    if bottom == rgba.height - 1:
+        edge_contacts.append("bottom")
+
+    remaining = set(visible)
+    component_sizes: list[int] = []
+    neighbor_offsets = [
+        (dx, dy)
+        for dy in (-1, 0, 1)
+        for dx in (-1, 0, 1)
+        if (dx, dy) != (0, 0)
+    ]
+    while remaining:
+        seed = remaining.pop()
+        stack = [seed]
+        size = 0
+        while stack:
+            x, y = stack.pop()
+            size += 1
+            for dx, dy in neighbor_offsets:
+                neighbor = (x + dx, y + dy)
+                if neighbor in remaining:
+                    remaining.remove(neighbor)
+                    stack.append(neighbor)
+        component_sizes.append(size)
+    component_sizes.sort(reverse=True)
+    isolated_pixels = sum(1 for size in component_sizes if size == 1)
+
+    metrics = {
+        "bounding_box": [left, top, right + 1, bottom + 1],
+        "bounding_box_fill_ratio": round(len(visible) / bbox_area, 6),
+        "canvas_coverage_ratio": round(len(visible) / (rgba.width * rgba.height), 6),
+        "connected_components": len(component_sizes),
+        "component_sizes": component_sizes,
+        "isolated_pixels": isolated_pixels,
+        "edge_contacts": edge_contacts,
+    }
+    warnings: list[dict[str, Any]] = []
+    if edge_contacts:
+        warnings.append(
+            {
+                "code": "canvas_edge_contact",
+                "value": edge_contacts,
+                "message": "visible pixels touch the canvas edge; inspect cropping and action-safe padding",
+            }
+        )
+    if isolated_pixels:
+        warnings.append(
+            {
+                "code": "isolated_pixels",
+                "value": isolated_pixels,
+                "message": "isolated visible pixels may be accidental noise",
+            }
+        )
+    if len(component_sizes) > 4:
+        warnings.append(
+            {
+                "code": "fragmented_silhouette",
+                "value": len(component_sizes),
+                "message": "many disconnected visible components may weaken the silhouette",
+            }
+        )
+    return metrics, warnings
 
 
 def _positive_int(value: str) -> int:
@@ -610,6 +725,7 @@ def render_grid_asset(args: argparse.Namespace) -> int:
     spec_copy_path = output_dir / "spec.json"
     native_path = output_dir / "native.png"
     preview_path = output_dir / f"preview-x{args.scale}.png"
+    review_path = output_dir / f"review-x{args.scale}.png"
     report_path = output_dir / "report.json"
 
     payload, native, max_visible_colors = load_grid_spec(spec_path)
@@ -619,6 +735,7 @@ def render_grid_asset(args: argparse.Namespace) -> int:
         (width * args.scale, height * args.scale),
         Image.Resampling.NEAREST,
     ).save(preview_path, format="PNG")
+    _checkerboard_review(native, args.scale).save(review_path, format="PNG")
     _write_json(spec_copy_path, payload)
 
     report = audit_image(
@@ -637,10 +754,15 @@ def render_grid_asset(args: argparse.Namespace) -> int:
         "palette_entries": len(payload["palette"]),
         "row_count": len(payload["rows"]),
     }
+    visual_metrics, visual_warnings = _grid_visual_review(native)
+    report["visual_metrics"] = visual_metrics
+    report["visual_warnings"] = visual_warnings
+    report["visual_review"] = "REQUIRED"
     report["outputs"] = {
         "spec": str(spec_copy_path),
         "native": str(native_path),
         "preview": str(preview_path),
+        "review": str(review_path),
     }
     _write_json(report_path, report)
     print(json.dumps(report, sort_keys=True))

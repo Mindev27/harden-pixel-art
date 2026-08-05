@@ -22,8 +22,9 @@ creating or editing a spec.
 3. Write a PixelGridSpec JSON file. Use one grid symbol per native pixel.
 4. Run `scripts/pixelart.py render` and require exit code 0 plus `status: PASS`
    in `report.json`.
-5. Inspect the enlarged nearest-neighbor preview. Check silhouette, anatomy,
-   negative space, clusters, isolated noise, and canvas occupancy.
+5. Inspect the checkerboard `review-xN.png` and the exact transparent
+   `preview-xN.png`. Read `visual_warnings` in the report, then check silhouette,
+   anatomy, negative space, clusters, isolated noise, and canvas occupancy.
 6. Edit the grid rows or palette and rerender until the visual gate passes. Do
    not weaken the contract or hand-edit the report.
 7. Deliver `native.png` as the authoritative asset. Label the enlarged PNG as a
@@ -35,8 +36,8 @@ python scripts/pixelart.py render sprite.json \
   --output-dir output
 ```
 
-The renderer writes `spec.json`, `native.png`, `preview-xN.png`, and
-`report.json`.
+The renderer writes `spec.json`, `native.png`, an exact `preview-xN.png`, a
+checkerboard `review-xN.png`, and `report.json`.
 
 ## Authoring rules
 
@@ -47,6 +48,7 @@ The renderer writes `spec.json`, `native.png`, `preview-xN.png`, and
 - Remove details that the target resolution cannot represent cleanly.
 - Never add antialiasing, partial alpha, gradients, or subpixel coordinates.
 - Reject a visually unreadable result even when the mechanical report passes.
+- Treat visual warnings as review prompts, not automatic proof of failure.
 
 ## Image-generation boundary
 

@@ -53,15 +53,38 @@ class PixelArtTests(unittest.TestCase):
                 )
 
             self.assertEqual(exit_code, pixelart.EXIT_PASS)
-            native = Image.open(output_dir / "native.png").convert("RGBA")
-            self.assertEqual(native.size, (4, 3))
-            self.assertEqual(native.getpixel((0, 0)), (0, 0, 0, 0))
-            self.assertEqual(native.getpixel((1, 1)), (208, 144, 48, 255))
-            preview = Image.open(output_dir / "preview-x4.png").convert("RGBA")
-            self.assertEqual(preview.size, (16, 12))
+            with Image.open(output_dir / "native.png") as opened:
+                native = opened.convert("RGBA")
+                self.assertEqual(native.size, (4, 3))
+                self.assertEqual(native.getpixel((0, 0)), (0, 0, 0, 0))
+                self.assertEqual(native.getpixel((1, 1)), (208, 144, 48, 255))
+            with Image.open(output_dir / "preview-x4.png") as opened:
+                preview = opened.convert("RGBA")
+                self.assertEqual(preview.size, (16, 12))
+            with Image.open(output_dir / "review-x4.png") as review:
+                self.assertEqual(review.size, (16, 12))
             report = json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "PASS")
             self.assertEqual(report["operation"], "render-grid")
+            self.assertEqual(report["visual_review"], "REQUIRED")
+            self.assertEqual(report["visual_metrics"]["connected_components"], 1)
+
+    def test_grid_visual_review_reports_edge_contact_and_isolated_pixels(self) -> None:
+        image = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+        image.putpixel((0, 0), (20, 30, 40, 255))
+        image.putpixel((3, 3), (50, 60, 70, 255))
+
+        metrics, warnings = pixelart._grid_visual_review(image)
+
+        self.assertEqual(metrics["connected_components"], 2)
+        self.assertEqual(metrics["isolated_pixels"], 2)
+        self.assertEqual(
+            set(metrics["edge_contacts"]),
+            {"left", "right", "top", "bottom"},
+        )
+        warning_codes = {warning["code"] for warning in warnings}
+        self.assertIn("canvas_edge_contact", warning_codes)
+        self.assertIn("isolated_pixels", warning_codes)
 
     def test_grid_spec_rejects_invalid_row_length(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

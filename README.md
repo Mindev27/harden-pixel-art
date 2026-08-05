@@ -58,11 +58,15 @@ output/
 ├── spec.json
 ├── native.png
 ├── preview-x8.png
+├── review-x8.png
 └── report.json
 ```
 
 Malformed rows, missing palette entries, partial alpha, hidden RGB under
-transparency, and excessive colors fail closed.
+transparency, and excessive colors fail closed. The report also includes
+non-blocking visual warnings for edge contact, isolated pixels, and fragmented
+silhouettes. `review-x8.png` composites the sprite over a checkerboard without
+changing the authoritative transparent preview.
 
 Audit an existing native asset and its preview independently:
 
