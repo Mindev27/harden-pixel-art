@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from PIL import Image
@@ -19,6 +20,118 @@ SPEC.loader.exec_module(pixelart)
 
 
 class PixelArtTests(unittest.TestCase):
+    def test_animate_locks_idle_and_writes_shared_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            idle_path = root / "idle.png"
+            strip_path = root / "strip.png"
+            output_dir = root / "animation"
+
+            idle = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+            for y in range(2, 7):
+                for x in range(2, 6):
+                    idle.putpixel((x, y), (180, 60, 40, 255))
+            idle.putpixel((4, 3), (20, 20, 20, 255))
+            idle.save(idle_path)
+
+            strip = Image.new("RGBA", (80, 16), (0, 0, 0, 0))
+            colors = [
+                (100, 100, 100, 255),
+                (200, 100, 20, 255),
+                (220, 180, 30, 255),
+                (120, 80, 40, 255),
+            ]
+            for frame, color in enumerate(colors):
+                origin = frame * 16
+                for y in range(3, 14):
+                    for x in range(origin + 3 + frame, origin + 11 + frame):
+                        if x < origin + 16:
+                            strip.putpixel((x, y), color)
+            strip.save(strip_path)
+
+            with redirect_stdout(io.StringIO()):
+                exit_code = pixelart.main(
+                    [
+                        "animate",
+                        str(strip_path),
+                        "--idle",
+                        str(idle_path),
+                        "--frame-count",
+                        "4",
+                        "--columns",
+                        "5",
+                        "--width",
+                        "8",
+                        "--height",
+                        "8",
+                        "--colors",
+                        "5",
+                        "--scale",
+                        "4",
+                        "--fps",
+                        "10",
+                        "--return-to-idle",
+                        "--output-dir",
+                        str(output_dir),
+                    ]
+                )
+
+            self.assertEqual(exit_code, pixelart.EXIT_PASS)
+            first = Image.open(output_dir / "frames" / "frame-00.png").convert("RGBA")
+            last = Image.open(output_dir / "frames" / "frame-03.png").convert("RGBA")
+            self.assertEqual(pixelart._pixel_data(first), pixelart._pixel_data(idle))
+            self.assertEqual(pixelart._pixel_data(last), pixelart._pixel_data(idle))
+            self.assertTrue((output_dir / "sheet.png").is_file())
+            self.assertTrue((output_dir / "preview-sheet-x4.png").is_file())
+            self.assertTrue((output_dir / "preview.gif").is_file())
+            report = json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["visual_review"], "REQUIRED")
+            checks = {item["name"]: item["passed"] for item in report["checks"]}
+            self.assertTrue(checks["unused_sheet_cells_empty"])
+
+    def test_animate_rejects_non_divisible_source_grid(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            idle_path = root / "idle.png"
+            strip_path = root / "strip.png"
+            idle = Image.new("RGBA", (4, 4), (40, 50, 60, 255))
+            idle.save(idle_path)
+            Image.new("RGBA", (10, 8), (80, 90, 100, 255)).save(strip_path)
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                exit_code = pixelart.main(
+                    [
+                        "animate",
+                        str(strip_path),
+                        "--idle",
+                        str(idle_path),
+                        "--frame-count",
+                        "3",
+                        "--columns",
+                        "3",
+                        "--width",
+                        "4",
+                        "--height",
+                        "4",
+                        "--colors",
+                        "2",
+                        "--output-dir",
+                        str(root / "output"),
+                    ]
+                )
+
+            self.assertEqual(exit_code, pixelart.EXIT_ERROR)
+
+    def test_motion_review_warns_on_duplicate_frames(self) -> None:
+        frame = Image.new("RGBA", (4, 4), (10, 20, 30, 255))
+
+        _, changes, warnings = pixelart._motion_review([frame, frame.copy()], loop=True)
+
+        self.assertEqual(changes[0]["ratio"], 0.0)
+        codes = {warning["code"] for warning in warnings}
+        self.assertIn("duplicate_consecutive_frame", codes)
+
     def test_build_command_writes_audited_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

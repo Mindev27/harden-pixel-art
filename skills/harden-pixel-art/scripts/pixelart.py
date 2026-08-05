@@ -124,6 +124,264 @@ def normalize_image(
     return _quantize_visible(binary, max_colors)
 
 
+def _split_sheet(
+    sheet: Image.Image,
+    *,
+    columns: int,
+    rows: int,
+    frame_count: int,
+) -> list[Image.Image]:
+    if frame_count > columns * rows:
+        raise PixelArtError("frame count exceeds the source grid capacity")
+    if sheet.width % columns != 0 or sheet.height % rows != 0:
+        raise PixelArtError("source sheet dimensions must be divisible by columns and rows")
+    cell_width = sheet.width // columns
+    cell_height = sheet.height // rows
+    frames = []
+    for index in range(frame_count):
+        column = index % columns
+        row = index // columns
+        box = (
+            column * cell_width,
+            row * cell_height,
+            (column + 1) * cell_width,
+            (row + 1) * cell_height,
+        )
+        frames.append(sheet.crop(box).convert("RGBA"))
+    return frames
+
+
+def _palette_candidates(
+    pixels: list[tuple[int, int, int]],
+    limit: int,
+) -> list[tuple[int, int, int]]:
+    if not pixels or limit < 1:
+        return []
+    unique = sorted(set(pixels))
+    if len(unique) <= limit:
+        return unique
+    strip = Image.new("RGB", (len(pixels), 1))
+    strip.putdata(pixels)
+    indexed = strip.quantize(
+        colors=limit,
+        method=Image.Quantize.MEDIANCUT,
+        dither=Image.Dither.NONE,
+    )
+    palette = indexed.getpalette()
+    counts: dict[int, int] = {}
+    for raw_index in _pixel_data(indexed):
+        index = int(raw_index)
+        counts[index] = counts.get(index, 0) + 1
+    candidates = []
+    for index in sorted(counts, key=lambda item: (-counts[item], item)):
+        offset = index * 3
+        candidates.append(tuple(palette[offset : offset + 3]))
+    return candidates
+
+
+def _map_to_palette(
+    image: Image.Image,
+    palette: list[tuple[int, int, int]],
+) -> Image.Image:
+    if not palette:
+        raise PixelArtError("cannot map visible pixels without a palette")
+    output: list[tuple[int, int, int, int]] = []
+    for red, green, blue, alpha in _pixel_data(image.convert("RGBA")):
+        if alpha == 0:
+            output.append((0, 0, 0, 0))
+            continue
+        nearest = min(
+            palette,
+            key=lambda color: (
+                (red - color[0]) ** 2
+                + (green - color[1]) ** 2
+                + (blue - color[2]) ** 2
+            ),
+        )
+        output.append((*nearest, 255))
+    result = Image.new("RGBA", image.size)
+    result.putdata(output)
+    return result
+
+
+def normalize_animation_frames(
+    source_frames: list[Image.Image],
+    idle: Image.Image,
+    *,
+    width: int,
+    height: int,
+    max_colors: int,
+    alpha_threshold: int,
+    return_to_idle: bool,
+) -> tuple[list[Image.Image], list[tuple[int, int, int]]]:
+    """Normalize frames with a shared palette while preserving idle exactly."""
+    idle = idle.convert("RGBA")
+    if idle.size != (width, height):
+        raise PixelArtError("idle dimensions do not match the animation frame contract")
+    idle_palette = sorted(
+        {
+            (red, green, blue)
+            for red, green, blue, alpha in _pixel_data(idle)
+            if alpha == 255
+        }
+    )
+    if not idle_palette:
+        raise PixelArtError("idle frame is empty")
+    if len(idle_palette) > max_colors:
+        raise PixelArtError("idle frame already exceeds the animation color limit")
+
+    prepared = [
+        _binarize_alpha(_resize_native(frame, (width, height)), alpha_threshold)
+        for frame in source_frames
+    ]
+    prepared[0] = idle.copy()
+    if return_to_idle and len(prepared) > 1:
+        prepared[-1] = idle.copy()
+
+    action_pixels = [
+        (red, green, blue)
+        for frame in prepared[1:]
+        for red, green, blue, alpha in _pixel_data(frame)
+        if alpha == 255
+    ]
+    candidates = _palette_candidates(action_pixels, max_colors)
+    shared_palette = list(idle_palette)
+    for color in candidates:
+        if color not in shared_palette:
+            shared_palette.append(color)
+        if len(shared_palette) == max_colors:
+            break
+
+    normalized = [idle.copy()]
+    for index, frame in enumerate(prepared[1:], start=1):
+        if return_to_idle and index == len(prepared) - 1:
+            normalized.append(idle.copy())
+        else:
+            normalized.append(_map_to_palette(frame, shared_palette))
+    return normalized, shared_palette
+
+
+def _compose_sheet(
+    frames: list[Image.Image],
+    *,
+    width: int,
+    height: int,
+    columns: int,
+    rows: int,
+) -> Image.Image:
+    sheet = Image.new("RGBA", (width * columns, height * rows), (0, 0, 0, 0))
+    for index, frame in enumerate(frames):
+        x = (index % columns) * width
+        y = (index // columns) * height
+        sheet.alpha_composite(frame, (x, y))
+    return sheet
+
+
+def _pixel_change_ratio(left: Image.Image, right: Image.Image) -> float:
+    left_pixels = _pixel_data(left.convert("RGBA"))
+    right_pixels = _pixel_data(right.convert("RGBA"))
+    changed = sum(1 for before, after in zip(left_pixels, right_pixels) if before != after)
+    return changed / len(left_pixels) if left_pixels else 0.0
+
+
+def _frame_geometry(frame: Image.Image) -> dict[str, Any]:
+    visible = [
+        (index % frame.width, index // frame.width)
+        for index, pixel in enumerate(_pixel_data(frame.convert("RGBA")))
+        if pixel[3] == 255
+    ]
+    if not visible:
+        return {"empty": True, "bbox": None, "anchor_x": None, "baseline": None}
+    xs = [point[0] for point in visible]
+    ys = [point[1] for point in visible]
+    left, right = min(xs), max(xs)
+    top, bottom = min(ys), max(ys)
+    return {
+        "empty": False,
+        "bbox": [left, top, right + 1, bottom + 1],
+        "anchor_x": round((left + right) / 2, 3),
+        "baseline": bottom,
+    }
+
+
+def _motion_review(
+    frames: list[Image.Image],
+    *,
+    loop: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    geometry = [_frame_geometry(frame) for frame in frames]
+    changes = [
+        round(_pixel_change_ratio(frames[index - 1], frames[index]), 6)
+        for index in range(1, len(frames))
+    ]
+    warnings: list[dict[str, Any]] = []
+    for index, ratio in enumerate(changes, start=1):
+        if ratio == 0:
+            warnings.append(
+                {
+                    "code": "duplicate_consecutive_frame",
+                    "frame": index,
+                    "message": "frame is identical to the previous frame",
+                }
+            )
+        elif ratio < 0.01:
+            warnings.append(
+                {
+                    "code": "low_frame_change",
+                    "frame": index,
+                    "value": ratio,
+                    "message": "very few pixels change from the previous frame",
+                }
+            )
+        elif ratio > 0.8:
+            warnings.append(
+                {
+                    "code": "high_frame_change",
+                    "frame": index,
+                    "value": ratio,
+                    "message": "most pixels change; inspect character identity and continuity",
+                }
+            )
+    reference = geometry[0]
+    if not reference["empty"]:
+        anchor_tolerance = max(1.0, frames[0].width * 0.25)
+        baseline_tolerance = max(1.0, frames[0].height * 0.25)
+        for index, item in enumerate(geometry[1:], start=1):
+            if item["empty"]:
+                continue
+            anchor_drift = abs(float(item["anchor_x"]) - float(reference["anchor_x"]))
+            baseline_drift = abs(int(item["baseline"]) - int(reference["baseline"]))
+            if anchor_drift > anchor_tolerance:
+                warnings.append(
+                    {
+                        "code": "anchor_drift",
+                        "frame": index,
+                        "value": round(anchor_drift, 3),
+                        "message": "visible bounds move far from the idle horizontal anchor",
+                    }
+                )
+            if baseline_drift > baseline_tolerance:
+                warnings.append(
+                    {
+                        "code": "baseline_drift",
+                        "frame": index,
+                        "value": baseline_drift,
+                        "message": "visible bounds move far from the idle baseline",
+                    }
+                )
+    if loop and len(frames) > 1:
+        closure = round(_pixel_change_ratio(frames[-1], frames[0]), 6)
+        if closure > 0.5:
+            warnings.append(
+                {
+                    "code": "rough_loop_closure",
+                    "value": closure,
+                    "message": "last-to-first change is large for a loop",
+                }
+            )
+    return geometry, [{"from": index, "to": index + 1, "ratio": ratio} for index, ratio in enumerate(changes)], warnings
+
+
 def _check(name: str, passed: bool, expected: Any, actual: Any) -> dict[str, Any]:
     return {
         "name": name,
@@ -248,6 +506,224 @@ def build_asset(args: argparse.Namespace) -> int:
     return EXIT_PASS if report["status"] == "PASS" else EXIT_CONTRACT
 
 
+def animate_asset(args: argparse.Namespace) -> int:
+    if args.colors > 256:
+        raise PixelArtError("max colors cannot exceed 256")
+    if args.frame_count < 2 or args.frame_count > 12:
+        raise PixelArtError("animation frame count must be between 2 and 12")
+    if args.frame_count > args.columns * args.rows:
+        raise PixelArtError("frame count exceeds the output grid capacity")
+
+    source_path = Path(args.input)
+    idle_path = Path(args.idle)
+    output_dir = Path(args.output_dir)
+    frames_dir = output_dir / "frames"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    idle_report = audit_image(
+        idle_path,
+        width=args.width,
+        height=args.height,
+        max_colors=args.colors,
+    )
+    if idle_report["status"] != "PASS":
+        failures = [
+            item["name"] for item in idle_report["checks"] if not item["passed"]
+        ]
+        raise PixelArtError(f"idle frame fails its hard contract: {', '.join(failures)}")
+
+    idle, _ = _load_rgba(idle_path)
+    source_sheet, _ = _load_rgba(source_path)
+    source_frames = _split_sheet(
+        source_sheet,
+        columns=args.columns,
+        rows=args.rows,
+        frame_count=args.frame_count,
+    )
+    frames, shared_palette = normalize_animation_frames(
+        source_frames,
+        idle,
+        width=args.width,
+        height=args.height,
+        max_colors=args.colors,
+        alpha_threshold=args.alpha_threshold,
+        return_to_idle=args.return_to_idle,
+    )
+
+    source_sheet.save(output_dir / "source-strip.png", format="PNG")
+    idle.save(output_dir / "idle.png", format="PNG")
+    frame_paths = []
+    for index, frame in enumerate(frames):
+        frame_path = frames_dir / f"frame-{index:02d}.png"
+        frame.save(frame_path, format="PNG")
+        frame_paths.append(frame_path)
+
+    sheet_path = output_dir / "sheet.png"
+    preview_sheet_path = output_dir / f"preview-sheet-x{args.scale}.png"
+    gif_path = output_dir / "preview.gif"
+    report_path = output_dir / "report.json"
+    sheet = _compose_sheet(
+        frames,
+        width=args.width,
+        height=args.height,
+        columns=args.columns,
+        rows=args.rows,
+    )
+    sheet.save(sheet_path, format="PNG")
+    preview_sheet_size = (sheet.width * args.scale, sheet.height * args.scale)
+    sheet.resize(preview_sheet_size, Image.Resampling.NEAREST).save(
+        preview_sheet_path,
+        format="PNG",
+    )
+
+    preview_frames = [
+        frame.resize(
+            (args.width * args.scale, args.height * args.scale),
+            Image.Resampling.NEAREST,
+        )
+        for frame in frames
+    ]
+    gif_options: dict[str, Any] = {
+        "format": "GIF",
+        "save_all": True,
+        "append_images": preview_frames[1:],
+        "duration": max(20, round(1000 / args.fps)),
+        "disposal": 2,
+        "optimize": False,
+    }
+    if args.loop:
+        gif_options["loop"] = 0
+    preview_frames[0].save(gif_path, **gif_options)
+
+    sheet_report = audit_image(
+        sheet_path,
+        width=args.width * args.columns,
+        height=args.height * args.rows,
+        max_colors=args.colors,
+        preview_path=preview_sheet_path,
+        scale=args.scale,
+    )
+    frame_reports = [
+        audit_image(
+            path,
+            width=args.width,
+            height=args.height,
+            max_colors=args.colors,
+        )
+        for path in frame_paths
+    ]
+    reloaded_idle, _ = _load_rgba(idle_path)
+    reloaded_first, _ = _load_rgba(frame_paths[0])
+    first_matches_idle = _pixel_data(reloaded_first) == _pixel_data(reloaded_idle)
+    last_matches_idle = None
+    if args.return_to_idle:
+        reloaded_last, _ = _load_rgba(frame_paths[-1])
+        last_matches_idle = _pixel_data(reloaded_last) == _pixel_data(reloaded_idle)
+
+    reloaded_sheet, _ = _load_rgba(sheet_path)
+    frame_cells_match = True
+    for index, frame_path in enumerate(frame_paths):
+        saved_frame, _ = _load_rgba(frame_path)
+        x = (index % args.columns) * args.width
+        y = (index // args.columns) * args.height
+        cell = reloaded_sheet.crop((x, y, x + args.width, y + args.height))
+        if _pixel_data(cell) != _pixel_data(saved_frame):
+            frame_cells_match = False
+            break
+    unused_cells_empty = True
+    for index in range(args.frame_count, args.columns * args.rows):
+        x = (index % args.columns) * args.width
+        y = (index // args.columns) * args.height
+        cell = reloaded_sheet.crop((x, y, x + args.width, y + args.height))
+        if any(pixel != (0, 0, 0, 0) for pixel in _pixel_data(cell)):
+            unused_cells_empty = False
+            break
+
+    with Image.open(gif_path) as gif:
+        gif_frame_count = int(getattr(gif, "n_frames", 1))
+        gif_size = gif.size
+
+    checks = [
+        {
+            **item,
+            "name": f"sheet_{item['name']}",
+        }
+        for item in sheet_report["checks"]
+    ]
+    checks.extend(
+        [
+            _check(
+                "all_frame_contracts",
+                all(report["status"] == "PASS" for report in frame_reports),
+                True,
+                [report["status"] for report in frame_reports],
+            ),
+            _check("first_frame_idle_lock", first_matches_idle, True, first_matches_idle),
+            _check("frame_files_match_sheet", frame_cells_match, True, frame_cells_match),
+            _check("unused_sheet_cells_empty", unused_cells_empty, True, unused_cells_empty),
+            _check(
+                "gif_frame_count",
+                gif_frame_count == args.frame_count,
+                args.frame_count,
+                gif_frame_count,
+            ),
+            _check(
+                "gif_dimensions",
+                gif_size == (args.width * args.scale, args.height * args.scale),
+                [args.width * args.scale, args.height * args.scale],
+                list(gif_size),
+            ),
+        ]
+    )
+    if args.return_to_idle:
+        checks.append(
+            _check("last_frame_idle_lock", bool(last_matches_idle), True, last_matches_idle)
+        )
+
+    geometry, changes, warnings = _motion_review(frames, loop=args.loop)
+    passed = all(item["passed"] for item in checks)
+    report = {
+        "report_version": REPORT_VERSION,
+        "operation": "animate",
+        "status": "PASS" if passed else "FAIL",
+        "source": str(source_path),
+        "idle": str(idle_path),
+        "contract": {
+            "frame_width": args.width,
+            "frame_height": args.height,
+            "frame_count": args.frame_count,
+            "columns": args.columns,
+            "rows": args.rows,
+            "max_visible_colors": args.colors,
+            "binary_alpha": True,
+            "idle_lock": True,
+            "return_to_idle": args.return_to_idle,
+            "fps": args.fps,
+            "loop": args.loop,
+        },
+        "metrics": {
+            "shared_palette": [list(color) for color in shared_palette],
+            "shared_palette_size": len(shared_palette),
+            "frames": geometry,
+            "frame_changes": changes,
+            "gif_frame_count": gif_frame_count,
+        },
+        "checks": checks,
+        "motion_warnings": warnings,
+        "visual_review": "REQUIRED",
+        "outputs": {
+            "frames": [str(path) for path in frame_paths],
+            "sheet": str(sheet_path),
+            "preview_sheet": str(preview_sheet_path),
+            "preview_gif": str(gif_path),
+        },
+    }
+    _write_json(report_path, report)
+    print(json.dumps(report, sort_keys=True))
+    return EXIT_PASS if passed else EXIT_CONTRACT
+
+
 def audit_asset(args: argparse.Namespace) -> int:
     if args.colors > 256:
         raise PixelArtError("max colors cannot exceed 256")
@@ -282,6 +758,26 @@ def create_parser() -> argparse.ArgumentParser:
     build.add_argument("--scale", type=_positive_int, default=8)
     build.add_argument("--output-dir", required=True)
     build.set_defaults(handler=build_asset)
+
+    animate = subparsers.add_parser(
+        "animate",
+        help="normalize a generated strip with a locked idle frame",
+    )
+    animate.add_argument("input")
+    animate.add_argument("--idle", required=True)
+    animate.add_argument("--frame-count", type=_positive_int, required=True)
+    animate.add_argument("--columns", type=_positive_int, required=True)
+    animate.add_argument("--rows", type=_positive_int, default=1)
+    animate.add_argument("--width", type=_positive_int, required=True)
+    animate.add_argument("--height", type=_positive_int, required=True)
+    animate.add_argument("--colors", type=_positive_int, required=True)
+    animate.add_argument("--alpha-threshold", type=_byte_value, default=128)
+    animate.add_argument("--scale", type=_positive_int, default=8)
+    animate.add_argument("--fps", type=_positive_int, default=8)
+    animate.add_argument("--loop", action="store_true")
+    animate.add_argument("--return-to-idle", action="store_true")
+    animate.add_argument("--output-dir", required=True)
+    animate.set_defaults(handler=animate_asset)
 
     audit = subparsers.add_parser("audit", help="independently audit a native PNG")
     audit.add_argument("input")
