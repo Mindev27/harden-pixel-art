@@ -20,6 +20,100 @@ SPEC.loader.exec_module(pixelart)
 
 
 class PixelArtTests(unittest.TestCase):
+    def test_render_grid_command_writes_exact_pixels_and_audited_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec_path = root / "sprite.json"
+            output_dir = root / "output"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "format": "pixel-grid-spec",
+                        "version": 1,
+                        "width": 4,
+                        "height": 3,
+                        "max_visible_colors": 2,
+                        "palette": ["#00000000", "#203040", "#d09030"],
+                        "rows": ["0110", "1221", "0110"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with redirect_stdout(io.StringIO()):
+                exit_code = pixelart.main(
+                    [
+                        "render",
+                        str(spec_path),
+                        "--scale",
+                        "4",
+                        "--output-dir",
+                        str(output_dir),
+                    ]
+                )
+
+            self.assertEqual(exit_code, pixelart.EXIT_PASS)
+            native = Image.open(output_dir / "native.png").convert("RGBA")
+            self.assertEqual(native.size, (4, 3))
+            self.assertEqual(native.getpixel((0, 0)), (0, 0, 0, 0))
+            self.assertEqual(native.getpixel((1, 1)), (208, 144, 48, 255))
+            preview = Image.open(output_dir / "preview-x4.png").convert("RGBA")
+            self.assertEqual(preview.size, (16, 12))
+            report = json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["operation"], "render-grid")
+
+    def test_grid_spec_rejects_invalid_row_length(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            spec_path = Path(directory) / "invalid.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "format": "pixel-grid-spec",
+                        "version": 1,
+                        "width": 3,
+                        "height": 1,
+                        "max_visible_colors": 1,
+                        "palette": ["#00000000", "#ffffff"],
+                        "rows": ["01"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                exit_code = pixelart.main(
+                    [
+                        "render",
+                        str(spec_path),
+                        "--output-dir",
+                        str(Path(directory) / "output"),
+                    ]
+                )
+
+            self.assertEqual(exit_code, pixelart.EXIT_ERROR)
+
+    def test_grid_spec_rejects_partial_alpha_palette_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            spec_path = Path(directory) / "invalid-alpha.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "format": "pixel-grid-spec",
+                        "version": 1,
+                        "width": 1,
+                        "height": 1,
+                        "max_visible_colors": 1,
+                        "palette": ["#ffffff80"],
+                        "rows": ["0"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(pixelart.PixelArtError, "binary alpha"):
+                pixelart.load_grid_spec(spec_path)
+
     def test_animate_locks_idle_and_writes_shared_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -131,6 +225,39 @@ class PixelArtTests(unittest.TestCase):
         self.assertEqual(changes[0]["ratio"], 0.0)
         codes = {warning["code"] for warning in warnings}
         self.assertIn("duplicate_consecutive_frame", codes)
+
+    def test_animation_palette_stays_capped_when_idle_uses_full_budget(self) -> None:
+        idle = Image.new("RGBA", (4, 4))
+        idle.putdata(
+            [
+                (index * 16, index * 8, index * 4, 255)
+                for index in range(16)
+            ]
+        )
+        action = Image.new("RGBA", (4, 4), (250, 240, 230, 255))
+
+        frames, shared_palette = pixelart.normalize_animation_frames(
+            [idle.copy(), action],
+            idle,
+            width=4,
+            height=4,
+            max_colors=16,
+            alpha_threshold=128,
+            return_to_idle=False,
+        )
+
+        self.assertEqual(len(shared_palette), 16)
+        self.assertLessEqual(
+            len(
+                {
+                    pixel[:3]
+                    for frame in frames
+                    for pixel in pixelart._pixel_data(frame)
+                    if pixel[3] == 255
+                }
+            ),
+            16,
+        )
 
     def test_build_command_writes_audited_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

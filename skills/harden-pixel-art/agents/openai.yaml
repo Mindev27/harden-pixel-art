@@ -1,4 +1,4 @@
 interface:
   display_name: "Harden Pixel Art"
-  short_description: "Harden generated pixel assets and animation frames"
-  default_prompt: "Use $harden-pixel-art to generate and validate a game-ready native pixel asset or animation."
+  short_description: "Author and validate true grid-native pixel assets"
+  default_prompt: "Use $harden-pixel-art to author a native PixelGridSpec, render it without interpolation, and validate the final game asset."

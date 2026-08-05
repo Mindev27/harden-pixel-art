@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Iterable
@@ -16,10 +17,106 @@ REPORT_VERSION = 1
 EXIT_PASS = 0
 EXIT_CONTRACT = 1
 EXIT_ERROR = 2
+GRID_FORMAT = "pixel-grid-spec"
+GRID_VERSION = 1
+GRID_SYMBOLS = "0123456789abcdefghijklmnopqrstuvwxyz"
+GRID_MAX_DIMENSION = 512
 
 
 class PixelArtError(Exception):
     """Raised for invalid input or an unreadable asset."""
+
+
+def _grid_int(payload: dict[str, Any], key: str, *, maximum: int) -> int:
+    value = payload.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PixelArtError(f"grid spec {key} must be an integer")
+    if not 1 <= value <= maximum:
+        raise PixelArtError(f"grid spec {key} must be between 1 and {maximum}")
+    return value
+
+
+def _parse_grid_color(value: Any, index: int) -> tuple[int, int, int, int]:
+    if not isinstance(value, str) or re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", value) is None:
+        raise PixelArtError(
+            f"grid palette entry {index} must be #RRGGBB or #RRGGBBAA"
+        )
+    red = int(value[1:3], 16)
+    green = int(value[3:5], 16)
+    blue = int(value[5:7], 16)
+    alpha = int(value[7:9], 16) if len(value) == 9 else 255
+    if alpha not in {0, 255}:
+        raise PixelArtError(f"grid palette entry {index} must use binary alpha")
+    if alpha == 0 and (red, green, blue) != (0, 0, 0):
+        raise PixelArtError(
+            f"grid palette entry {index} must use #00000000 for transparency"
+        )
+    return red, green, blue, alpha
+
+
+def load_grid_spec(path: Path) -> tuple[dict[str, Any], Image.Image, int]:
+    """Load and validate a PixelGridSpec, then render its native pixels."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise PixelArtError(f"cannot read grid spec {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise PixelArtError("grid spec root must be an object")
+    if payload.get("format") != GRID_FORMAT:
+        raise PixelArtError(f"grid spec format must be {GRID_FORMAT!r}")
+    if payload.get("version") != GRID_VERSION:
+        raise PixelArtError(f"grid spec version must be {GRID_VERSION}")
+
+    width = _grid_int(payload, "width", maximum=GRID_MAX_DIMENSION)
+    height = _grid_int(payload, "height", maximum=GRID_MAX_DIMENSION)
+    max_visible_colors = _grid_int(
+        payload,
+        "max_visible_colors",
+        maximum=len(GRID_SYMBOLS),
+    )
+
+    raw_palette = payload.get("palette")
+    if not isinstance(raw_palette, list) or not raw_palette:
+        raise PixelArtError("grid spec palette must be a nonempty array")
+    if len(raw_palette) > len(GRID_SYMBOLS):
+        raise PixelArtError(
+            f"grid spec palette cannot exceed {len(GRID_SYMBOLS)} entries"
+        )
+    palette = [
+        _parse_grid_color(value, index)
+        for index, value in enumerate(raw_palette)
+    ]
+    if len(set(palette)) != len(palette):
+        raise PixelArtError("grid spec palette entries must be unique")
+    visible_palette_colors = {color[:3] for color in palette if color[3] == 255}
+    if len(visible_palette_colors) > max_visible_colors:
+        raise PixelArtError("grid spec palette exceeds max_visible_colors")
+
+    rows = payload.get("rows")
+    if not isinstance(rows, list) or len(rows) != height:
+        raise PixelArtError(f"grid spec rows must contain exactly {height} strings")
+    pixels: list[tuple[int, int, int, int]] = []
+    for row_index, row in enumerate(rows):
+        if not isinstance(row, str) or len(row) != width:
+            raise PixelArtError(
+                f"grid spec row {row_index} must contain exactly {width} symbols"
+            )
+        for column_index, symbol in enumerate(row):
+            if symbol not in GRID_SYMBOLS:
+                raise PixelArtError(
+                    f"grid spec row {row_index} column {column_index} has an invalid symbol"
+                )
+            palette_index = GRID_SYMBOLS.index(symbol)
+            if palette_index >= len(palette):
+                raise PixelArtError(
+                    f"grid spec row {row_index} column {column_index} references "
+                    f"missing palette entry {palette_index}"
+                )
+            pixels.append(palette[palette_index])
+
+    image = Image.new("RGBA", (width, height))
+    image.putdata(pixels)
+    return payload, image, max_visible_colors
 
 
 def _pixel_data(image: Image.Image) -> list[Any]:
@@ -247,10 +344,10 @@ def normalize_animation_frames(
     candidates = _palette_candidates(action_pixels, max_colors)
     shared_palette = list(idle_palette)
     for color in candidates:
+        if len(shared_palette) >= max_colors:
+            break
         if color not in shared_palette:
             shared_palette.append(color)
-        if len(shared_palette) == max_colors:
-            break
 
     normalized = [idle.copy()]
     for index, frame in enumerate(prepared[1:], start=1):
@@ -501,6 +598,50 @@ def build_asset(args: argparse.Namespace) -> int:
     report["operation"] = "build"
     report["source"] = str(source_path)
     report["alpha_threshold"] = args.alpha_threshold
+    _write_json(report_path, report)
+    print(json.dumps(report, sort_keys=True))
+    return EXIT_PASS if report["status"] == "PASS" else EXIT_CONTRACT
+
+
+def render_grid_asset(args: argparse.Namespace) -> int:
+    spec_path = Path(args.input)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    spec_copy_path = output_dir / "spec.json"
+    native_path = output_dir / "native.png"
+    preview_path = output_dir / f"preview-x{args.scale}.png"
+    report_path = output_dir / "report.json"
+
+    payload, native, max_visible_colors = load_grid_spec(spec_path)
+    width, height = native.size
+    native.save(native_path, format="PNG")
+    native.resize(
+        (width * args.scale, height * args.scale),
+        Image.Resampling.NEAREST,
+    ).save(preview_path, format="PNG")
+    _write_json(spec_copy_path, payload)
+
+    report = audit_image(
+        native_path,
+        width=width,
+        height=height,
+        max_colors=max_visible_colors,
+        preview_path=preview_path,
+        scale=args.scale,
+    )
+    report["operation"] = "render-grid"
+    report["spec"] = str(spec_path)
+    report["grid_spec"] = {
+        "format": GRID_FORMAT,
+        "version": GRID_VERSION,
+        "palette_entries": len(payload["palette"]),
+        "row_count": len(payload["rows"]),
+    }
+    report["outputs"] = {
+        "spec": str(spec_copy_path),
+        "native": str(native_path),
+        "preview": str(preview_path),
+    }
     _write_json(report_path, report)
     print(json.dumps(report, sort_keys=True))
     return EXIT_PASS if report["status"] == "PASS" else EXIT_CONTRACT
@@ -758,6 +899,15 @@ def create_parser() -> argparse.ArgumentParser:
     build.add_argument("--scale", type=_positive_int, default=8)
     build.add_argument("--output-dir", required=True)
     build.set_defaults(handler=build_asset)
+
+    render = subparsers.add_parser(
+        "render",
+        help="render a validated PixelGridSpec without interpolation",
+    )
+    render.add_argument("input")
+    render.add_argument("--scale", type=_positive_int, default=8)
+    render.add_argument("--output-dir", required=True)
+    render.set_defaults(handler=render_grid_asset)
 
     animate = subparsers.add_parser(
         "animate",

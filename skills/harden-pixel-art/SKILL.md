@@ -1,85 +1,88 @@
 ---
 name: harden-pixel-art
-description: Generate or normalize AI-created pixel-art-like images and action strips into strict native-resolution PNG game assets with exact dimensions, limited colors, binary alpha, locked idle frames, shared animation palettes, nearest-neighbor previews, and fail-closed audit reports. Use when Codex creates sprites, icons, tiles, sprite sheets, idle loops, wing flaps, mining actions, or other pixel graphics that must satisfy real raster constraints instead of merely looking pixelated.
+description: Author, render, and validate true native-resolution pixel graphics from a deterministic PixelGridSpec with exact pixel placement, limited palettes, binary alpha, and nearest-neighbor previews. Use when Codex creates or revises pixel art, sprites, icons, tiles, or small game assets that must be real grid-authored pixels rather than AI images that merely look pixelated; also use to audit existing native PNG assets. Treat high-resolution image generation and automatic downscaling as optional reference paths, never as the trusted final output.
 ---
 
 # Harden Pixel Art
 
-Treat every generated image as a precursor. Never deliver it as the final game
-asset without running the bundled hardener and reading its report.
+Make code own every final pixel. For 16x16 through 64x64 assets, author a
+PixelGridSpec instead of delivering an image-generator output or crushing a
+high-resolution picture into the target size.
 
-## Workflow
+Read [references/pixel-grid-spec.md](references/pixel-grid-spec.md) before
+creating or editing a spec.
 
-1. Resolve the requested native width, height, maximum visible colors, alpha
-   threshold, and integer preview scale. Default to `32x32`, 16 colors, alpha
-   threshold 128, and scale 8 when the user leaves them unspecified.
-2. For a static asset, generate one source image and run `scripts/pixelart.py
-   build`.
-3. For animation, first approve and audit one native idle PNG. Plan the poses,
-   generate the complete equal-cell action strip in one request, and run
-   `scripts/pixelart.py animate`. Do not generate frames independently unless
-   the user accepts identity drift.
-4. Require exit code 0 and `status: PASS` in `report.json`.
-5. Inspect both `native.png` and the enlarged preview for silhouette and semantic
-   quality. Do not claim that mechanical validation proves artistic quality.
-6. Regenerate the precursor when visual quality is unacceptable. Do not bypass,
-   weaken, or hand-edit the audit report.
-7. Deliver the native PNG as the authoritative asset. Label the enlarged file as
-   a preview only.
+## Core workflow
 
-## Build
+1. Resolve the native width, height, visible-color limit, transparent
+   background requirement, and intended canvas occupancy. Default to `32x32`,
+   16 visible colors, transparency, and an integer preview scale of 8.
+2. Plan a readable silhouette and compact palette. Spend pixels on identity and
+   pose before highlights or texture.
+3. Write a PixelGridSpec JSON file. Use one grid symbol per native pixel.
+4. Run `scripts/pixelart.py render` and require exit code 0 plus `status: PASS`
+   in `report.json`.
+5. Inspect the enlarged nearest-neighbor preview. Check silhouette, anatomy,
+   negative space, clusters, isolated noise, and canvas occupancy.
+6. Edit the grid rows or palette and rerender until the visual gate passes. Do
+   not weaken the contract or hand-edit the report.
+7. Deliver `native.png` as the authoritative asset. Label the enlarged PNG as a
+   preview only and keep the spec as the editable source.
 
 ```bash
-python scripts/pixelart.py build SOURCE \
-  --width 32 \
-  --height 32 \
-  --colors 16 \
-  --alpha-threshold 128 \
+python scripts/pixelart.py render sprite.json \
   --scale 8 \
-  --output-dir OUTPUT
+  --output-dir output
 ```
 
-## Animate
+The renderer writes `spec.json`, `native.png`, `preview-xN.png`, and
+`report.json`.
+
+## Authoring rules
+
+- Use palette index `0` for `#00000000` when transparency is needed.
+- Prefer a few intentional color clusters over scattered single pixels.
+- Keep the subject large enough to read while preserving action-safe padding.
+- Use palette changes for material separation and lighting, not fake smoothing.
+- Remove details that the target resolution cannot represent cleanly.
+- Never add antialiasing, partial alpha, gradients, or subpixel coordinates.
+- Reject a visually unreadable result even when the mechanical report passes.
+
+## Image-generation boundary
+
+Use an image generator only for optional concept, pose, or palette references.
+Never promote its bitmap directly to the final asset. Do not claim that prompts
+such as `pixel art` or `no anti-aliasing` create a trustworthy native grid.
+
+`build` remains a best-effort compatibility path for existing bitmaps. Clearly
+state that it guarantees raster constraints but cannot reconstruct intentional
+pixel clusters or preserve excessive detail. Prefer `render` for new assets.
+
+## Existing-asset audit
 
 ```bash
-python scripts/pixelart.py animate STRIP \
-  --idle IDLE \
-  --frame-count 8 \
-  --columns 8 \
-  --width 32 \
-  --height 32 \
-  --colors 16 \
-  --fps 10 \
-  --scale 8 \
-  --return-to-idle \
-  --output-dir OUTPUT
-```
-
-Use `--loop` for cycles such as idle or wing flaps. Use `--return-to-idle` for
-one-shot actions that recover to the approved pose. Require the generated first
-frame to match the idle pixels exactly. Treat `motion_warnings` as visual-review
-prompts rather than hard failures.
-
-## Independent audit
-
-```bash
-python scripts/pixelart.py audit NATIVE \
-  --preview PREVIEW \
+python scripts/pixelart.py audit native.png \
+  --preview preview-x8.png \
   --width 32 \
   --height 32 \
   --colors 16 \
   --scale 8 \
-  --report REPORT
+  --report audit.json
 ```
 
-Treat any nonzero exit code as a failed hard contract. Do not promote or copy a
-failed asset into a game asset directory.
+Treat any nonzero exit code as a failed hard contract.
+
+## Animation boundary
+
+Treat the current bitmap-strip `animate` command as experimental. Do not use it
+to promise identity preservation or natural motion. Author and approve one
+static grid asset first; add structured grid-frame deltas only after the static
+workflow passes visual review.
 
 ## Hard boundaries
 
-- Do not use bilinear, bicubic, Lanczos, or fractional scaling for previews.
-- Do not count fully transparent pixels as visible palette colors.
-- Do not accept partial alpha or nonzero RGB hidden under full transparency.
-- Do not present a high-resolution preview as the native source asset.
-- Do not describe motion quality, silhouettes, or pixel-cluster aesthetics as
-  mechanically guaranteed.
+- Do not use bilinear, bicubic, Lanczos, or fractional preview scaling.
+- Do not count transparent pixels as visible palette colors.
+- Do not accept partial alpha or hidden RGB under transparency.
+- Do not describe mechanical validation as proof of artistic quality.
+- Do not silently increase resolution or palette size to force a pass.

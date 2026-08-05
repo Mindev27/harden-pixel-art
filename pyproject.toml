@@ -1,7 +1,7 @@
 [project]
 name = "harden-pixel-art"
-version = "0.2.0"
-description = "A deterministic pixel-raster gate for AI-generated game art"
+version = "0.3.0"
+description = "Deterministic grid authoring and raster validation for pixel game art"
 requires-python = ">=3.10"
 dependencies = [
   "Pillow>=10.0",
