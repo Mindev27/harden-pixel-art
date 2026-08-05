@@ -20,6 +20,136 @@ SPEC.loader.exec_module(pixelart)
 
 
 class PixelArtTests(unittest.TestCase):
+    def test_animate_grid_applies_independent_deltas_and_locks_base(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_path = root / "base.json"
+            animation_path = root / "animation.json"
+            output_dir = root / "output"
+            base_path.write_text(
+                json.dumps(
+                    {
+                        "format": "pixel-grid-spec",
+                        "version": 1,
+                        "width": 4,
+                        "height": 4,
+                        "max_visible_colors": 2,
+                        "palette": ["#00000000", "#203040", "#d09030"],
+                        "rows": ["0000", "0110", "0110", "0000"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            animation_path.write_text(
+                json.dumps(
+                    {
+                        "format": "pixel-grid-animation-spec",
+                        "version": 1,
+                        "base": "base.json",
+                        "columns": 3,
+                        "loop": False,
+                        "return_to_base": True,
+                        "frames": [
+                            {
+                                "name": "base",
+                                "duration_ms": 100,
+                                "clear": [],
+                                "set": [],
+                            },
+                            {
+                                "name": "spark",
+                                "duration_ms": 140,
+                                "clear": [[1, 1]],
+                                "set": [[0, 0, "2"]],
+                            },
+                            {
+                                "name": "return",
+                                "duration_ms": 100,
+                                "clear": [],
+                                "set": [],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with redirect_stdout(io.StringIO()):
+                exit_code = pixelart.main(
+                    [
+                        "animate-grid",
+                        str(animation_path),
+                        "--scale",
+                        "4",
+                        "--output-dir",
+                        str(output_dir),
+                    ]
+                )
+
+            self.assertEqual(exit_code, pixelart.EXIT_PASS)
+            with Image.open(output_dir / "frames" / "frame-00.png") as opened:
+                first = opened.convert("RGBA")
+            with Image.open(output_dir / "frames" / "frame-01.png") as opened:
+                changed = opened.convert("RGBA")
+            with Image.open(output_dir / "frames" / "frame-02.png") as opened:
+                last = opened.convert("RGBA")
+            self.assertEqual(pixelart._pixel_data(first), pixelart._pixel_data(last))
+            self.assertEqual(changed.getpixel((0, 0)), (208, 144, 48, 255))
+            self.assertEqual(changed.getpixel((1, 1)), (0, 0, 0, 0))
+            self.assertTrue((output_dir / "preview.gif").is_file())
+            self.assertTrue((output_dir / "review.gif").is_file())
+            portable = pixelart.load_grid_animation_spec(output_dir / "spec.json")
+            self.assertEqual(len(portable["frames"]), 3)
+            report = json.loads((output_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "PASS")
+            checks = {item["name"]: item["passed"] for item in report["checks"]}
+            self.assertTrue(checks["first_frame_base_lock"])
+            self.assertTrue(checks["last_frame_base_lock"])
+
+    def test_grid_animation_rejects_duplicate_patch_coordinate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_path = root / "base.json"
+            animation_path = root / "animation.json"
+            base_path.write_text(
+                json.dumps(
+                    {
+                        "format": "pixel-grid-spec",
+                        "version": 1,
+                        "width": 1,
+                        "height": 1,
+                        "max_visible_colors": 1,
+                        "palette": ["#00000000", "#ffffff"],
+                        "rows": ["1"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            animation_path.write_text(
+                json.dumps(
+                    {
+                        "format": "pixel-grid-animation-spec",
+                        "version": 1,
+                        "base": "base.json",
+                        "columns": 2,
+                        "loop": False,
+                        "return_to_base": False,
+                        "frames": [
+                            {"duration_ms": 100, "clear": [], "set": []},
+                            {
+                                "duration_ms": 100,
+                                "clear": [[0, 0]],
+                                "set": [[0, 0, "1"]],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(pixelart.PixelArtError, "more than once"):
+                pixelart.load_grid_animation_spec(animation_path)
+
     def test_render_grid_command_writes_exact_pixels_and_audited_preview(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

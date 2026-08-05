@@ -19,6 +19,8 @@ EXIT_CONTRACT = 1
 EXIT_ERROR = 2
 GRID_FORMAT = "pixel-grid-spec"
 GRID_VERSION = 1
+GRID_ANIMATION_FORMAT = "pixel-grid-animation-spec"
+GRID_ANIMATION_VERSION = 1
 GRID_SYMBOLS = "0123456789abcdefghijklmnopqrstuvwxyz"
 GRID_MAX_DIMENSION = 512
 
@@ -117,6 +119,180 @@ def load_grid_spec(path: Path) -> tuple[dict[str, Any], Image.Image, int]:
     image = Image.new("RGBA", (width, height))
     image.putdata(pixels)
     return payload, image, max_visible_colors
+
+
+def _patch_coordinate(
+    value: Any,
+    *,
+    width: int,
+    height: int,
+    frame_index: int,
+    operation: str,
+) -> tuple[int, int]:
+    if not isinstance(value, list) or len(value) < 2:
+        raise PixelArtError(
+            f"animation frame {frame_index} {operation} entry must start with [x, y]"
+        )
+    x, y = value[0], value[1]
+    if (
+        isinstance(x, bool)
+        or isinstance(y, bool)
+        or not isinstance(x, int)
+        or not isinstance(y, int)
+    ):
+        raise PixelArtError(
+            f"animation frame {frame_index} {operation} coordinates must be integers"
+        )
+    if not 0 <= x < width or not 0 <= y < height:
+        raise PixelArtError(
+            f"animation frame {frame_index} {operation} coordinate {(x, y)} is outside the canvas"
+        )
+    return x, y
+
+
+def load_grid_animation_spec(path: Path) -> dict[str, Any]:
+    """Load a base grid and render independent per-frame pixel deltas."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise PixelArtError(f"cannot read grid animation spec {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise PixelArtError("grid animation spec root must be an object")
+    if payload.get("format") != GRID_ANIMATION_FORMAT:
+        raise PixelArtError(
+            f"grid animation spec format must be {GRID_ANIMATION_FORMAT!r}"
+        )
+    if payload.get("version") != GRID_ANIMATION_VERSION:
+        raise PixelArtError(
+            f"grid animation spec version must be {GRID_ANIMATION_VERSION}"
+        )
+
+    base_value = payload.get("base")
+    if not isinstance(base_value, str) or not base_value.strip():
+        raise PixelArtError("grid animation spec base must be a relative JSON path")
+    base_path = path.parent / base_value
+    base_payload, base, max_visible_colors = load_grid_spec(base_path)
+    palette = [
+        _parse_grid_color(value, index)
+        for index, value in enumerate(base_payload["palette"])
+    ]
+    if palette[0] != (0, 0, 0, 0):
+        raise PixelArtError(
+            "grid animation base palette entry 0 must be #00000000"
+        )
+
+    raw_frames = payload.get("frames")
+    if not isinstance(raw_frames, list) or not 2 <= len(raw_frames) <= 12:
+        raise PixelArtError("grid animation spec must contain 2 through 12 frames")
+    columns = _grid_int(payload, "columns", maximum=len(raw_frames))
+    loop = payload.get("loop")
+    return_to_base = payload.get("return_to_base")
+    if not isinstance(loop, bool):
+        raise PixelArtError("grid animation spec loop must be boolean")
+    if not isinstance(return_to_base, bool):
+        raise PixelArtError("grid animation spec return_to_base must be boolean")
+
+    frames: list[Image.Image] = []
+    durations: list[int] = []
+    frame_names: list[str | None] = []
+    width, height = base.size
+    for frame_index, raw_frame in enumerate(raw_frames):
+        if not isinstance(raw_frame, dict):
+            raise PixelArtError(f"animation frame {frame_index} must be an object")
+        duration = raw_frame.get("duration_ms")
+        if isinstance(duration, bool) or not isinstance(duration, int):
+            raise PixelArtError(
+                f"animation frame {frame_index} duration_ms must be an integer"
+            )
+        if not 20 <= duration <= 10000:
+            raise PixelArtError(
+                f"animation frame {frame_index} duration_ms must be between 20 and 10000"
+            )
+        name = raw_frame.get("name")
+        if name is not None and not isinstance(name, str):
+            raise PixelArtError(f"animation frame {frame_index} name must be a string")
+
+        clear_operations = raw_frame.get("clear", [])
+        set_operations = raw_frame.get("set", [])
+        if not isinstance(clear_operations, list) or not isinstance(set_operations, list):
+            raise PixelArtError(
+                f"animation frame {frame_index} clear and set must be arrays"
+            )
+        frame = base.copy()
+        touched: set[tuple[int, int]] = set()
+        for operation_index, operation in enumerate(clear_operations):
+            if not isinstance(operation, list) or len(operation) != 2:
+                raise PixelArtError(
+                    f"animation frame {frame_index} clear entry {operation_index} must be [x, y]"
+                )
+            coordinate = _patch_coordinate(
+                operation,
+                width=width,
+                height=height,
+                frame_index=frame_index,
+                operation="clear",
+            )
+            if coordinate in touched:
+                raise PixelArtError(
+                    f"animation frame {frame_index} modifies coordinate {coordinate} more than once"
+                )
+            touched.add(coordinate)
+            frame.putpixel(coordinate, palette[0])
+        for operation_index, operation in enumerate(set_operations):
+            if not isinstance(operation, list) or len(operation) != 3:
+                raise PixelArtError(
+                    f"animation frame {frame_index} set entry {operation_index} must be [x, y, symbol]"
+                )
+            coordinate = _patch_coordinate(
+                operation,
+                width=width,
+                height=height,
+                frame_index=frame_index,
+                operation="set",
+            )
+            symbol = operation[2]
+            if not isinstance(symbol, str) or len(symbol) != 1 or symbol not in GRID_SYMBOLS:
+                raise PixelArtError(
+                    f"animation frame {frame_index} set symbol must be one lowercase grid symbol"
+                )
+            palette_index = GRID_SYMBOLS.index(symbol)
+            if palette_index == 0:
+                raise PixelArtError(
+                    f"animation frame {frame_index} must use clear for transparent pixels"
+                )
+            if palette_index >= len(palette):
+                raise PixelArtError(
+                    f"animation frame {frame_index} references missing palette entry {palette_index}"
+                )
+            if coordinate in touched:
+                raise PixelArtError(
+                    f"animation frame {frame_index} modifies coordinate {coordinate} more than once"
+                )
+            touched.add(coordinate)
+            frame.putpixel(coordinate, palette[palette_index])
+        frames.append(frame)
+        durations.append(duration)
+        frame_names.append(name)
+
+    if _pixel_data(frames[0]) != _pixel_data(base):
+        raise PixelArtError("grid animation first frame must resolve to the exact base grid")
+    if return_to_base and _pixel_data(frames[-1]) != _pixel_data(base):
+        raise PixelArtError(
+            "grid animation return_to_base requires the last frame to resolve to the base grid"
+        )
+    return {
+        "payload": payload,
+        "base_path": base_path,
+        "base_payload": base_payload,
+        "base": base,
+        "frames": frames,
+        "durations": durations,
+        "frame_names": frame_names,
+        "columns": columns,
+        "loop": loop,
+        "return_to_base": return_to_base,
+        "max_visible_colors": max_visible_colors,
+    }
 
 
 def _pixel_data(image: Image.Image) -> list[Any]:
@@ -769,6 +945,229 @@ def render_grid_asset(args: argparse.Namespace) -> int:
     return EXIT_PASS if report["status"] == "PASS" else EXIT_CONTRACT
 
 
+def render_grid_animation_asset(args: argparse.Namespace) -> int:
+    spec_path = Path(args.input)
+    output_dir = Path(args.output_dir)
+    frames_dir = output_dir / "frames"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    animation = load_grid_animation_spec(spec_path)
+    payload = animation["payload"]
+    base = animation["base"]
+    frames = animation["frames"]
+    durations = animation["durations"]
+    columns = animation["columns"]
+    max_visible_colors = animation["max_visible_colors"]
+    width, height = base.size
+    rows = (len(frames) + columns - 1) // columns
+
+    spec_copy_path = output_dir / "spec.json"
+    base_spec_path = output_dir / "base-spec.json"
+    base_path = output_dir / "base.png"
+    sheet_path = output_dir / "sheet.png"
+    preview_sheet_path = output_dir / f"preview-sheet-x{args.scale}.png"
+    review_sheet_path = output_dir / f"review-sheet-x{args.scale}.png"
+    preview_gif_path = output_dir / "preview.gif"
+    review_gif_path = output_dir / "review.gif"
+    report_path = output_dir / "report.json"
+
+    portable_payload = {**payload, "base": base_spec_path.name}
+    _write_json(spec_copy_path, portable_payload)
+    _write_json(base_spec_path, animation["base_payload"])
+    base.save(base_path, format="PNG")
+    frame_paths: list[Path] = []
+    for index, frame in enumerate(frames):
+        frame_path = frames_dir / f"frame-{index:02d}.png"
+        frame.save(frame_path, format="PNG")
+        frame_paths.append(frame_path)
+
+    sheet = _compose_sheet(
+        frames,
+        width=width,
+        height=height,
+        columns=columns,
+        rows=rows,
+    )
+    sheet.save(sheet_path, format="PNG")
+    preview_sheet = sheet.resize(
+        (sheet.width * args.scale, sheet.height * args.scale),
+        Image.Resampling.NEAREST,
+    )
+    preview_sheet.save(preview_sheet_path, format="PNG")
+    _checkerboard_review(sheet, args.scale).save(review_sheet_path, format="PNG")
+
+    preview_frames = [
+        frame.resize(
+            (width * args.scale, height * args.scale),
+            Image.Resampling.NEAREST,
+        )
+        for frame in frames
+    ]
+    review_frames = [_checkerboard_review(frame, args.scale) for frame in frames]
+    gif_options: dict[str, Any] = {
+        "format": "GIF",
+        "save_all": True,
+        "append_images": preview_frames[1:],
+        "duration": durations,
+        "disposal": 2,
+        "optimize": False,
+    }
+    review_gif_options = {**gif_options, "append_images": review_frames[1:]}
+    if animation["loop"]:
+        gif_options["loop"] = 0
+        review_gif_options["loop"] = 0
+    preview_frames[0].save(preview_gif_path, **gif_options)
+    review_frames[0].save(review_gif_path, **review_gif_options)
+
+    sheet_report = audit_image(
+        sheet_path,
+        width=width * columns,
+        height=height * rows,
+        max_colors=max_visible_colors,
+        preview_path=preview_sheet_path,
+        scale=args.scale,
+    )
+    frame_reports = [
+        audit_image(
+            path,
+            width=width,
+            height=height,
+            max_colors=max_visible_colors,
+        )
+        for path in frame_paths
+    ]
+    reloaded_sheet, _ = _load_rgba(sheet_path)
+    frame_cells_match = True
+    for index, frame_path in enumerate(frame_paths):
+        saved_frame, _ = _load_rgba(frame_path)
+        x = (index % columns) * width
+        y = (index // columns) * height
+        cell = reloaded_sheet.crop((x, y, x + width, y + height))
+        if _pixel_data(cell) != _pixel_data(saved_frame):
+            frame_cells_match = False
+            break
+    unused_cells_empty = True
+    for index in range(len(frames), columns * rows):
+        x = (index % columns) * width
+        y = (index // columns) * height
+        cell = reloaded_sheet.crop((x, y, x + width, y + height))
+        if any(pixel != (0, 0, 0, 0) for pixel in _pixel_data(cell)):
+            unused_cells_empty = False
+            break
+
+    with Image.open(preview_gif_path) as gif:
+        gif_frame_count = int(getattr(gif, "n_frames", 1))
+        gif_size = gif.size
+    with Image.open(review_gif_path) as gif:
+        review_gif_frame_count = int(getattr(gif, "n_frames", 1))
+        review_gif_size = gif.size
+
+    checks = [
+        {**item, "name": f"sheet_{item['name']}"}
+        for item in sheet_report["checks"]
+    ]
+    checks.extend(
+        [
+            _check(
+                "all_frame_contracts",
+                all(report["status"] == "PASS" for report in frame_reports),
+                True,
+                [report["status"] for report in frame_reports],
+            ),
+            _check(
+                "first_frame_base_lock",
+                _pixel_data(frames[0]) == _pixel_data(base),
+                True,
+                _pixel_data(frames[0]) == _pixel_data(base),
+            ),
+            _check("frame_files_match_sheet", frame_cells_match, True, frame_cells_match),
+            _check("unused_sheet_cells_empty", unused_cells_empty, True, unused_cells_empty),
+            _check("gif_frame_count", gif_frame_count == len(frames), len(frames), gif_frame_count),
+            _check(
+                "gif_dimensions",
+                gif_size == (width * args.scale, height * args.scale),
+                [width * args.scale, height * args.scale],
+                list(gif_size),
+            ),
+            _check(
+                "review_gif_frame_count",
+                review_gif_frame_count == len(frames),
+                len(frames),
+                review_gif_frame_count,
+            ),
+            _check(
+                "review_gif_dimensions",
+                review_gif_size == (width * args.scale, height * args.scale),
+                [width * args.scale, height * args.scale],
+                list(review_gif_size),
+            ),
+        ]
+    )
+    if animation["return_to_base"]:
+        last_matches_base = _pixel_data(frames[-1]) == _pixel_data(base)
+        checks.append(
+            _check("last_frame_base_lock", last_matches_base, True, last_matches_base)
+        )
+
+    geometry, changes, motion_warnings = _motion_review(
+        frames,
+        loop=animation["loop"],
+    )
+    visual_metrics = []
+    visual_warnings: list[dict[str, Any]] = []
+    for index, frame in enumerate(frames):
+        metrics, warnings = _grid_visual_review(frame)
+        visual_metrics.append({"frame": index, **metrics})
+        visual_warnings.extend({"frame": index, **warning} for warning in warnings)
+    passed = all(item["passed"] for item in checks)
+    report = {
+        "report_version": REPORT_VERSION,
+        "operation": "animate-grid",
+        "status": "PASS" if passed else "FAIL",
+        "spec": str(spec_path),
+        "base_spec": str(animation["base_path"]),
+        "contract": {
+            "frame_width": width,
+            "frame_height": height,
+            "frame_count": len(frames),
+            "columns": columns,
+            "rows": rows,
+            "max_visible_colors": max_visible_colors,
+            "binary_alpha": True,
+            "base_lock": True,
+            "return_to_base": animation["return_to_base"],
+            "loop": animation["loop"],
+        },
+        "metrics": {
+            "durations_ms": durations,
+            "frame_names": animation["frame_names"],
+            "frames": geometry,
+            "frame_changes": changes,
+            "gif_frame_count": gif_frame_count,
+        },
+        "checks": checks,
+        "motion_warnings": motion_warnings,
+        "visual_metrics": visual_metrics,
+        "visual_warnings": visual_warnings,
+        "visual_review": "REQUIRED",
+        "outputs": {
+            "spec": str(spec_copy_path),
+            "base_spec": str(base_spec_path),
+            "base": str(base_path),
+            "frames": [str(path) for path in frame_paths],
+            "sheet": str(sheet_path),
+            "preview_sheet": str(preview_sheet_path),
+            "review_sheet": str(review_sheet_path),
+            "preview_gif": str(preview_gif_path),
+            "review_gif": str(review_gif_path),
+        },
+    }
+    _write_json(report_path, report)
+    print(json.dumps(report, sort_keys=True))
+    return EXIT_PASS if report["status"] == "PASS" else EXIT_CONTRACT
+
+
 def animate_asset(args: argparse.Namespace) -> int:
     if args.colors > 256:
         raise PixelArtError("max colors cannot exceed 256")
@@ -1030,6 +1429,15 @@ def create_parser() -> argparse.ArgumentParser:
     render.add_argument("--scale", type=_positive_int, default=8)
     render.add_argument("--output-dir", required=True)
     render.set_defaults(handler=render_grid_asset)
+
+    animate_grid = subparsers.add_parser(
+        "animate-grid",
+        help="render independent frame deltas from a PixelGridSpec base",
+    )
+    animate_grid.add_argument("input")
+    animate_grid.add_argument("--scale", type=_positive_int, default=8)
+    animate_grid.add_argument("--output-dir", required=True)
+    animate_grid.set_defaults(handler=render_grid_animation_asset)
 
     animate = subparsers.add_parser(
         "animate",

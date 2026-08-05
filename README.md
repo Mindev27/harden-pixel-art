@@ -12,6 +12,8 @@ pixel; image generation is optional reference material, not the trust boundary.
 - alpha values restricted to `0` or `255`;
 - zero RGB values in fully transparent pixels;
 - integer nearest-neighbor previews;
+- independent animation deltas from an immutable base grid;
+- exact first-frame and optional last-frame base locks;
 - a machine-readable PASS/FAIL report;
 - a nonzero exit code when a hard contract fails.
 
@@ -68,6 +70,15 @@ non-blocking visual warnings for edge contact, isolated pixels, and fragmented
 silhouettes. `review-x8.png` composites the sprite over a checkerboard without
 changing the authoritative transparent preview.
 
+Try the bundled example:
+
+```bash
+uv run python skills/harden-pixel-art/scripts/pixelart.py render \
+  examples/pickaxe-16.json \
+  --scale 16 \
+  --output-dir output/pickaxe
+```
+
 Audit an existing native asset and its preview independently:
 
 ```bash
@@ -94,11 +105,28 @@ uv run python skills/harden-pixel-art/scripts/pixelart.py build source.png \
   --output-dir output
 ```
 
-## Experimental animation
+## Grid-native animation
+
+PixelGridAnimationSpec frames are independent `clear` and `set` patches over
+one approved PixelGridSpec base. Frames cannot silently inherit mutations from
+the previous frame.
+
+```bash
+uv run python skills/harden-pixel-art/scripts/pixelart.py animate-grid \
+  examples/pickaxe-glint.animation.json \
+  --scale 16 \
+  --output-dir output/pickaxe-glint
+```
+
+The animation renderer writes native frame PNGs, exact and checkerboard sprite
+sheets, transparent and checkerboard GIFs, and `report.json`. The first frame
+must match the base exactly. `return_to_base: true` also locks the last frame.
+
+## Legacy bitmap animation
 
 The bitmap-strip animation path enforces layout and raster constraints but does
-not guarantee identity or natural motion. Approve one grid-authored static
-sprite before using it.
+not guarantee identity or natural motion. It remains available for compatibility
+but is not the preferred authoring path.
 
 ```bash
 uv run python skills/harden-pixel-art/scripts/pixelart.py animate generated-strip.png \
@@ -116,14 +144,14 @@ uv run python skills/harden-pixel-art/scripts/pixelart.py animate generated-stri
 
 ## Design
 
-The Codex Skill authors and visually reviews a PixelGridSpec. The bundled
-Python script is the deterministic trust boundary. It has no image-provider SDK
-and does not depend on another pixel-art project.
+The Codex Skill authors and visually reviews PixelGridSpec source and structured
+animation deltas. The bundled Python script is the deterministic trust boundary.
+It has no image-provider SDK and does not depend on another pixel-art project.
 
 ```text
 request -> PixelGridSpec -> render -> native PNG -> audit -> visual review
-              ^                                      |
-              +---------------- revise --------------+
+              |                                           |
+              +-> frame deltas -> animate-grid -> GIF ----+
 ```
 
 Runtime dependencies are intentionally limited to Pillow. The CLI uses only

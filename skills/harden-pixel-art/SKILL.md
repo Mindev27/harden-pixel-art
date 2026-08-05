@@ -1,6 +1,6 @@
 ---
 name: harden-pixel-art
-description: Author, render, and validate true native-resolution pixel graphics from a deterministic PixelGridSpec with exact pixel placement, limited palettes, binary alpha, and nearest-neighbor previews. Use when Codex creates or revises pixel art, sprites, icons, tiles, or small game assets that must be real grid-authored pixels rather than AI images that merely look pixelated; also use to audit existing native PNG assets. Treat high-resolution image generation and automatic downscaling as optional reference paths, never as the trusted final output.
+description: Author, animate, render, and validate true native-resolution pixel graphics from deterministic PixelGridSpec and PixelGridAnimationSpec files with exact pixel placement, limited palettes, binary alpha, base-locked frame deltas, and nearest-neighbor previews. Use when Codex creates or revises pixel art, sprites, icons, tiles, animation loops, or small game assets that must be real grid-authored pixels rather than AI images that merely look pixelated; also use to audit existing native PNG assets. Treat high-resolution image generation and automatic downscaling as optional reference paths, never as the trusted final output.
 ---
 
 # Harden Pixel Art
@@ -74,12 +74,33 @@ python scripts/pixelart.py audit native.png \
 
 Treat any nonzero exit code as a failed hard contract.
 
-## Animation boundary
+## Structured animation workflow
 
-Treat the current bitmap-strip `animate` command as experimental. Do not use it
-to promise identity preservation or natural motion. Author and approve one
-static grid asset first; add structured grid-frame deltas only after the static
-workflow passes visual review.
+Read
+[references/pixel-grid-animation-spec.md](references/pixel-grid-animation-spec.md)
+before creating an animation.
+
+1. Approve and retain one static PixelGridSpec as the base.
+2. Plan a short pose sequence and fixed timing.
+3. Author each frame as an independent `clear`/`set` delta from the base. Never
+   inherit changes from the previous frame.
+4. Keep the first frame base-locked. Use `return_to_base` for one-shot actions
+   that must recover to idle.
+5. Run `animate-grid`, require `status: PASS`, and inspect `review.gif`, the
+   review sheet, per-frame visual warnings, and motion warnings.
+6. Revise delta coordinates until motion and identity pass visual review.
+
+```bash
+python scripts/pixelart.py animate-grid animation.json \
+  --scale 8 \
+  --output-dir output
+```
+
+The renderer writes base-locked frame PNGs, exact and checkerboard sheets,
+transparent and checkerboard GIFs, and a report.
+
+Treat the older bitmap-strip `animate` command as a compatibility experiment.
+Do not use it to promise identity preservation or natural motion.
 
 ## Hard boundaries
 

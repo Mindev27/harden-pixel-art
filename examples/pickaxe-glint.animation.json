@@ -1,0 +1,35 @@
+{
+  "format": "pixel-grid-animation-spec",
+  "version": 1,
+  "name": "pickaxe-glint",
+  "base": "pickaxe-16.json",
+  "columns": 4,
+  "loop": true,
+  "return_to_base": true,
+  "frames": [
+    {
+      "name": "base",
+      "duration_ms": 220,
+      "clear": [],
+      "set": []
+    },
+    {
+      "name": "glint-left",
+      "duration_ms": 100,
+      "clear": [],
+      "set": [[6, 1, "6"], [7, 1, "6"]]
+    },
+    {
+      "name": "glint-right",
+      "duration_ms": 100,
+      "clear": [],
+      "set": [[10, 1, "6"], [11, 1, "6"]]
+    },
+    {
+      "name": "return",
+      "duration_ms": 300,
+      "clear": [],
+      "set": []
+    }
+  ]
+}
